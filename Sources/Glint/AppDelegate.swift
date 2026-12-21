@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "Glint")
+        statusItem.button?.image = Self.menuBarIcon()
 
         let menu = NSMenu()
         let capture = NSMenuItem(title: "Capture Area", action: #selector(captureFromMenu), keyEquivalent: "2")
@@ -46,6 +46,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if CommandLine.arguments.contains("--capture") { startCapture() }
+    }
+
+    /// Template version of the app icon: viewfinder brackets + sparkle, tinted by the system.
+    private static func menuBarIcon() -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { r in
+            let b = NSBezierPath()
+            let lo: CGFloat = 2, hi: CGFloat = 16, len: CGFloat = 4.5
+            for (x, y, dx, dy): (CGFloat, CGFloat, CGFloat, CGFloat) in [(lo, hi, 1, -1), (hi, hi, -1, -1), (lo, lo, 1, 1), (hi, lo, -1, 1)] {
+                b.move(to: NSPoint(x: x, y: y + dy * len))
+                b.line(to: NSPoint(x: x, y: y))
+                b.line(to: NSPoint(x: x + dx * len, y: y))
+            }
+            b.lineWidth = 1.6
+            b.lineCapStyle = .round
+            b.lineJoinStyle = .round
+            NSColor.black.set()
+            b.stroke()
+            let c = NSPoint(x: r.midX, y: r.midY), rad: CGFloat = 5, k: CGFloat = 0.9
+            let star = NSBezierPath()
+            star.move(to: NSPoint(x: c.x, y: c.y + rad))
+            star.curve(to: NSPoint(x: c.x + rad, y: c.y), controlPoint1: NSPoint(x: c.x + k, y: c.y + k), controlPoint2: NSPoint(x: c.x + k, y: c.y + k))
+            star.curve(to: NSPoint(x: c.x, y: c.y - rad), controlPoint1: NSPoint(x: c.x + k, y: c.y - k), controlPoint2: NSPoint(x: c.x + k, y: c.y - k))
+            star.curve(to: NSPoint(x: c.x - rad, y: c.y), controlPoint1: NSPoint(x: c.x - k, y: c.y - k), controlPoint2: NSPoint(x: c.x - k, y: c.y - k))
+            star.curve(to: NSPoint(x: c.x, y: c.y + rad), controlPoint1: NSPoint(x: c.x - k, y: c.y + k), controlPoint2: NSPoint(x: c.x - k, y: c.y + k))
+            star.fill()
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = "Glint"
+        return img
     }
 
     /// `open -a Glint` while running triggers a capture, so it can be bound from other tools.

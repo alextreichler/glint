@@ -40,3 +40,11 @@ Text: click to place, type, Enter to finish (Shift+Enter for a new line).
 - The frozen frame is shown as layer contents; the dim mask, border and handles are shape layers. Dragging a selection never repaints the screen.
 - Only the region an annotation touches is repainted.
 - Unannotated shots are a zero-copy crop. PNG encoding runs on a background queue after the overlay is gone, with Retina DPI metadata so shots paste at the right size.
+
+## Icon
+
+The icon is drawn in code. To change it, edit `scripts/make-icon.swift`, then run:
+
+```sh
+swift scripts/make-icon.swift . && iconutil -c icns build/AppIcon.iconset -o Resources/AppIcon.icns
+```
