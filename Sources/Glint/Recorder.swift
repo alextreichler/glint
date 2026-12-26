@@ -56,6 +56,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
 
     private let compositor: CameraCompositor?
     private let camera: Camera?
+    private let drawing: BurnIn?
+    private var drawnVersion = 0
     private let rectLock = NSLock()
     private var _cameraRect = CGRect.zero
     /// Where to burn in the camera, in output pixels from the bottom-left. Only used with `camera`.
@@ -66,12 +68,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
 
     /// - sourceRect: part of the display to record, in points from its top-left; nil records everything in `filter`.
     /// - camera: burned into each frame. Leave nil when the filter already captures the on-screen bubble.
+    /// - drawing: burned into each frame while there is any.
     init(filter: SCContentFilter, sourceRect: CGRect?, systemAudio: Bool, microphone: AVCaptureDevice?,
-         camera: Camera?, url: URL) throws {
+         camera: Camera?, drawing: BurnIn?, url: URL) throws {
         self.filter = filter
         self.url = url
         self.camera = camera
-        compositor = camera == nil ? nil : CameraCompositor()
+        self.drawing = drawing
+        compositor = camera == nil && drawing == nil ? nil : CameraCompositor()
 
         let points = sourceRect?.size ?? filter.contentRect.size
         pointWidth = points.width
@@ -248,9 +252,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     private func tick() {
         guard started, !stopped else { return }
         if writer.status == .failed { return interrupt(writer.error) }
-        // While the screen is still, keep the camera moving. Frames arrive a little after their
+        // While the screen is still, keep the camera and drawing moving. Frames arrive a little after their
         // timestamps, so stay behind the clock to leave room for the next one.
-        if compositor != nil {
+        if camera != nil || drawing.map({ $0.version != drawnVersion }) ?? false {
             let now = Self.now, ms = { CMTime(value: $0, timescale: 1000) }
             if !lastPTS.isValid || CMTimeSubtract(now, lastPTS) > ms(50) { appendFrame(at: CMTimeSubtract(now, ms(30))) }
         }
@@ -261,18 +265,23 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         }
     }
 
-    /// Appends the newest screen frame, with the camera burned in if there is one.
+    /// Appends the newest screen frame, with the camera and drawings burned in if there are any.
     private func appendFrame(at pts: CMTime) {
         guard let latest, !lastPTS.isValid || pts > lastPTS, video.isReadyForMoreMediaData else { return }
-        var frame = latest
+        var frame: CVPixelBuffer? = latest
+        let version = drawing?.version ?? 0
         if let compositor {
-            guard let pool = adaptor.pixelBufferPool else { return }
-            var out: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &out)
-            guard let out else { return }
-            compositor.render(screen: latest, camera: camera?.latestFrame, rect: cameraRect, into: out)
-            frame = out
+            let burn = { [self] (marks: CVPixelBuffer?) in
+                guard camera != nil || marks != nil else { return }       // nothing to add
+                frame = nil
+                guard let pool = adaptor.pixelBufferPool else { return }
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &frame)
+                if let frame { compositor.render(screen: latest, drawing: marks, camera: camera?.latestFrame, rect: cameraRect, into: frame) }
+            }
+            if let drawing { drawing.read(burn) } else { burn(nil) }
         }
+        guard let frame else { return }
+        drawnVersion = version
         if adaptor.append(frame, withPresentationTime: pts) { lastPTS = pts }
     }
 

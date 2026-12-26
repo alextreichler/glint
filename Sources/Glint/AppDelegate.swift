@@ -5,14 +5,15 @@ import ServiceManagement
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
-    private var hotKey: HotKey?
+    private var hotKeys: [HotKey] = []
+    private var captureItem: NSMenuItem!
     private let capturer = ScreenCapturer()
     private var session: CaptureSession?
     private var capturing = false
     private var loginItem: NSMenuItem!
     private let recording = RecordingController()
-    private var recordHotKey: HotKey?
     private var recordItem: NSMenuItem!
+    private var drawItem: NSMenuItem!
     private lazy var settings = SettingsWindow()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -20,12 +21,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = Self.menuBarIcon()
 
         let menu = NSMenu()
-        let capture = NSMenuItem(title: "Capture Area", action: #selector(captureFromMenu), keyEquivalent: "2")
-        capture.keyEquivalentModifierMask = [.command, .shift]
-        menu.addItem(capture)
-        recordItem = NSMenuItem(title: "Record Screen…", action: #selector(recordFromMenu), keyEquivalent: "2")
-        recordItem.keyEquivalentModifierMask = [.command, .shift, .option]
+        captureItem = NSMenuItem(title: "Capture Area", action: #selector(captureFromMenu), keyEquivalent: "")
+        menu.addItem(captureItem)
+        recordItem = NSMenuItem(title: "Record Screen…", action: #selector(recordFromMenu), keyEquivalent: "")
         menu.addItem(recordItem)
+        drawItem = NSMenuItem(title: "Draw on Screen", action: #selector(toggleDrawing), keyEquivalent: "")
+        drawItem.isHidden = true
+        menu.addItem(drawItem)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ","))
         loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -36,12 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
-        // ⌘⇧2 — free by default on macOS (3/4/5/6 are taken by the system).
-        hotKey = HotKey(keyCode: kVK_ANSI_2, modifiers: cmdKey | shiftKey) { [weak self] in
-            MainActor.assumeIsolated { self?.startCapture() }
-        }
-        recordHotKey = HotKey(keyCode: kVK_ANSI_2, modifiers: cmdKey | shiftKey | optionKey, id: 2) { [weak self] in
-            MainActor.assumeIsolated { self?.toggleRecording() }
+        registerShortcuts()
+        NotificationCenter.default.addObserver(forName: Shortcut.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.registerShortcuts() }
         }
         recording.onChange = { [weak self] in self?.recordingChanged() }
         recording.onCaptureError = { [weak self] in self?.showPermissionHelp($0) }
@@ -62,6 +61,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if CommandLine.arguments.contains("--capture") { startCapture() }
     }
+
+    private func registerShortcuts() {
+        hotKeys = []                    // release the old ones before claiming new ones
+        Shortcut.refused = []
+        for (i, action) in Shortcut.Action.allCases.enumerated() {
+            let s = action.shortcut
+            let item: NSMenuItem = [.screenshot: captureItem, .record: recordItem, .draw: drawItem][action]!
+            item.keyEquivalent = s.menuKey
+            item.keyEquivalentModifierMask = s.modifiers
+            guard !Shortcut.isPaused else { continue }
+            let key = HotKey(keyCode: s.keyCode, modifiers: s.carbonModifiers, id: UInt32(i + 1)) { [weak self] in
+                MainActor.assumeIsolated {
+                    switch action {
+                    case .screenshot: self?.startCapture()
+                    case .record: self?.toggleRecording()
+                    case .draw: self?.toggleDrawing()
+                    }
+                }
+            }
+            if key.isRegistered { hotKeys.append(key) } else { Shortcut.refused.insert(action) }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { CameraStyle.saveFraming() }
 
     /// Template version of the app icon: viewfinder brackets + sparkle, tinted by the system.
     private static func menuBarIcon() -> NSImage {
@@ -119,7 +142,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recording.toggle()
     }
 
+    @objc private func toggleDrawing() {
+        guard session == nil else { return }
+        recording.toggleDrawing()
+    }
+
     private func recordingChanged() {
+        drawItem.isHidden = !recording.isRecording
         recordItem.title = recording.isIdle ? "Record Screen…" : recording.isRecording ? "Stop Recording"
             : recording.isMakingGIF ? "Cancel GIF" : "Cancel Recording"
         statusItem.button?.image = recording.isRecording
@@ -151,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startCapture() {
         guard session == nil, !capturing, !recording.isPicking else { return }
         capturing = true
+        Toast.dismiss()
         Task {
             defer { capturing = false }
             do {

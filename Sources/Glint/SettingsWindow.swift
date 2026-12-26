@@ -58,8 +58,9 @@ private final class CameraLookView: NSStackView {
         }
         func label(_ s: String) -> NSTextField { NSTextField(labelWithString: s) }
         let grid = NSGridView(views: [
-            [label("Shape:"), shape], [label("Border:"), border], [label("Background:"), background], [label("Zoom:"), zoom],
-            [NSGridCell.emptyContentView, NSButton(title: "Choose Image…", target: self, action: #selector(chooseImage))],
+            [label("Shape:"), shape], [label("Border:"), border], [label("Background:"), background],
+            [NSGridCell.emptyContentView, NSButton(title: "Choose Image…", target: self, action: #selector(chooseImage))], [label("Zoom:"), zoom],
+            [NSGridCell.emptyContentView, NSView()],         // takes up the height left beside the preview
         ])
         grid.rowSpacing = 10
         grid.column(at: 0).xPlacement = .trailing
@@ -160,8 +161,11 @@ private final class CameraLookView: NSStackView {
 }
 
 @MainActor
-final class SettingsWindow: NSWindowController {
+final class SettingsWindow: NSWindowController, NSWindowDelegate {
     private let look = CameraLookView()
+    private let shortcuts = Shortcut.Action.allCases.map(ShortcutButton.init)
+    private let shortcutNote = NSTextField(labelWithString: "")
+    private let countdown = NSButton(checkboxWithTitle: "Count down 3 seconds before recording", target: nil, action: nil)
     private var paths: [SaveFolder: NSPathControl] = [:]
     private var resets: [SaveFolder: NSButton] = [:]
 
@@ -201,7 +205,23 @@ final class SettingsWindow: NSWindowController {
         let note = NSTextField(labelWithString: "GIFs go with recordings unless you choose a folder. If a folder isn't available, its default is used.")
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: [heading, grid, note, lookHeading, look])
+        let keysHeading = NSTextField(labelWithString: "Shortcuts and recording")
+        keysHeading.font = heading.font
+        var keys: [NSView] = []
+        for (action, button) in zip(Shortcut.Action.allCases, shortcuts) {
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 104).isActive = true
+            button.onChange = { [weak self] in self?.refreshShortcuts() }
+            keys += [NSTextField(labelWithString: "\(action.title):"), button]
+        }
+        let keyRow = NSStackView(views: keys)
+        keyRow.spacing = 10
+        for i in [1, 3] { keyRow.setCustomSpacing(20, after: keys[i]) }
+        shortcutNote.font = note.font
+        shortcutNote.textColor = .systemOrange
+        countdown.target = self
+        countdown.action = #selector(countdownChanged)
+
+        let stack = NSStackView(views: [heading, grid, note, keysHeading, keyRow, shortcutNote, countdown, lookHeading, look])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
@@ -216,6 +236,7 @@ final class SettingsWindow: NSWindowController {
             grid.trailingAnchor.constraint(lessThanOrEqualTo: stack.trailingAnchor),
         ])
         window.contentView = content
+        window.delegate = self
         refresh()
         window.setContentSize(content.fittingSize)
         window.center()
@@ -230,12 +251,26 @@ final class SettingsWindow: NSWindowController {
 
     private func refresh() {
         look.refresh()
+        refreshShortcuts()
+        countdown.state = RecordSettings.countdown ? .on : .off
         for folder in SaveFolder.allCases {
             paths[folder]?.url = folder.url
             paths[folder]?.toolTip = folder.url.path
             resets[folder]?.isEnabled = folder.custom != nil
         }
     }
+
+    private func refreshShortcuts() {
+        shortcuts.forEach { $0.refresh() }
+        let refused = Shortcut.Action.allCases.filter(Shortcut.refused.contains).map(\.title)
+        shortcutNote.stringValue = refused.isEmpty ? "" : "Already used by another app: \(refused.joined(separator: ", ")). Choose a different shortcut."
+        shortcutNote.isHidden = refused.isEmpty
+    }
+
+    func windowWillClose(_ notification: Notification) { shortcuts.forEach { $0.stop() } }
+    func windowDidResignKey(_ notification: Notification) { shortcuts.forEach { $0.stop() } }
+
+    @objc private func countdownChanged() { RecordSettings.countdown = countdown.state == .on }
 
     @objc private func choose(_ sender: NSButton) {
         guard let window else { return }

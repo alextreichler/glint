@@ -20,6 +20,7 @@ enum Exporter {
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.setData(data, forType: .png)
+                MainActor.assumeIsolated { Toast.show("Copied to clipboard") }
             }
         }
     }
@@ -30,6 +31,8 @@ enum Exporter {
             guard let data = png(image, scale: scale) else { return }
             do {
                 try data.write(to: url, options: .atomic)
+                let folder = FileManager.default.displayName(atPath: url.deletingLastPathComponent().path)
+                DispatchQueue.main.async { MainActor.assumeIsolated { Toast.show("Saved to \(folder)", reveal: url) } }
             } catch {
                 DispatchQueue.main.async {
                     let alert = NSAlert(error: error)

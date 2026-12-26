@@ -20,6 +20,7 @@ final class RecordingController {
     private var hud: RecordingHUD?
     private var border: RecordingPanel?
     private var bubble: CameraBubble?
+    private var drawing: Drawing?
     private var camera: Camera?
     private var recorder: Recorder?
     private var preparation: Task<Void, Never>?
@@ -28,6 +29,7 @@ final class RecordingController {
     private var tracker: DisplayLink?
     private var gifTask: Task<Void, Error>?
     private var startedAt = Date()
+    private var startNow = false
     private var trackedWindow: WindowInfo?
     private var mapped: (window: NSRect, bubble: NSRect)?
     private var finishWaiters: [() -> Void] = []
@@ -112,10 +114,11 @@ final class RecordingController {
         reactivatePreviousApp()
 
         // The HUD must be on screen before the filter is made, or Glint isn't listed as an app to exclude.
-        let hud = RecordingHUD(screen: screen, onStop: { [weak self] in self?.toggle() },
-                               onDiscard: { [weak self] in self?.discard() })
+        let hud = RecordingHUD(screen: screen, onPrimary: { [weak self] in self?.hudPrimary() },
+                               onDiscard: { [weak self] in self?.discard() },
+                               onDraw: { [weak self] in self?.toggleDrawing() })
         self.hud = hud
-        hud.show("Getting ready…", recording: false)
+        hud.show(.gettingReady)
         hud.orderFrontRegardless()
         switch target {
         case .screen: break
@@ -139,6 +142,12 @@ final class RecordingController {
             b.orderFrontRegardless()
         }
 
+        let recorded = if case let .screen(s) = target { s.frame } else { region }
+        let drawing = Drawing(region: recorded, hud: hud,
+                              output: Recorder.outputSize(points: recorded.size, scale: screen.backingScaleFactor).width / recorded.width)
+        self.drawing = drawing
+        drawing.onToggle = { [weak hud] in hud?.isDrawing = $0 }
+        if let trackedWindow { drawing.follow(trackedWindow.frame) }     // it may have moved since
         let recorder = try await makeRecorder(target, microphone: microphone)
         self.recorder = recorder
         recorder.onInterrupted = { [weak self] error in
@@ -153,9 +162,17 @@ final class RecordingController {
         }
         updateCameraRect()
 
-        for n in [3, 2, 1] {
-            hud.show("Recording in \(n)…", recording: false)
-            try await Task.sleep(for: .seconds(1))
+        startNow = !RecordSettings.countdown
+        let start = ContinuousClock.now
+        while !startNow, case let left = 3 - (ContinuousClock.now - start) / .seconds(1), left > 0 {
+            hud.show(.countdown(Int(left.rounded(.up))))
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        // Without the full countdown, the camera and microphone may still be waking up.
+        let ready = ContinuousClock.now
+        while !recorder.isMicReady || camera.map({ $0.latestFrame == nil }) ?? false, ContinuousClock.now - ready < .seconds(2) {
+            hud.show(.gettingReady)
+            try await Task.sleep(for: .milliseconds(50))
         }
         try await recorder.start()
         startedAt = Date()
@@ -185,7 +202,8 @@ final class RecordingController {
             }
         }
         return try Recorder(filter: filter, sourceRect: sourceRect, systemAudio: RecordSettings.systemAudio,
-                            microphone: microphone, camera: trackedWindow == nil ? nil : camera, url: url)
+                            microphone: microphone, camera: trackedWindow == nil ? nil : camera,
+                            drawing: drawing?.burnIn, url: url)
     }
 
     private func requestAccess(_ type: AVMediaType) async throws {
@@ -214,11 +232,21 @@ final class RecordingController {
         return p
     }
 
+    /// The HUD's main button: skip the countdown, or stop.
+    private func hudPrimary() {
+        if state == .preparing { startNow = true } else { toggle() }
+    }
+
     // MARK: - While recording
+
+    /// Starts or ends drawing on what's being recorded.
+    func toggleDrawing() {
+        if state == .recording { drawing?.toggle() }
+    }
 
     private func tick() {
         let s = Int(Date().timeIntervalSince(startedAt))
-        hud?.show(String(format: "%d:%02d", s / 60, s % 60), recording: true)
+        hud?.show(.recording(String(format: "%d:%02d", s / 60, s % 60)))
     }
 
     /// Keeps the border and camera bubble with the recorded window.
@@ -239,7 +267,9 @@ final class RecordingController {
             }
             if now.isOnScreen != old.isOnScreen {
                 if now.isOnScreen { border?.orderFrontRegardless() } else { border?.orderOut(nil) }
+                drawing?.isShown = now.isOnScreen
             }
+            drawing?.follow(now.frame)
         }
         updateCameraRect()
     }
@@ -281,11 +311,19 @@ final class RecordingController {
 
     private func makeGIF(from video: URL, on screen: NSScreen) async throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("Glint-\(UUID().uuidString).gif")
-        let task = Task.detached(priority: .userInitiated) { try await GIFExporter.export(video, to: temp) }
+        let hud = RecordingHUD(screen: screen, onPrimary: {}, onDiscard: { [weak self] in self?.gifTask?.cancel() }, onDraw: {})
+        let task = Task.detached(priority: .userInitiated) {
+            var shown = -1
+            try await GIFExporter.export(video, to: temp) { done in
+                let percent = Int(done * 100)
+                guard percent != shown else { return }
+                shown = percent
+                DispatchQueue.main.async { hud.show(.makingGIF(done)) }
+            }
+        }
         gifTask = task
         onChange?()
-        let hud = RecordingHUD(screen: screen, onStop: {}, onDiscard: { task.cancel() })
-        hud.show("Making GIF…", recording: false)
+        hud.show(.makingGIF(0))
         hud.orderFrontRegardless()
         defer {
             hud.orderOut(nil)
@@ -319,6 +357,8 @@ final class RecordingController {
         tracker?.stop()
         tracker = nil
         camera?.stop()
+        drawing?.close()
+        drawing = nil
         for p in [hud, border, bubble] as [NSPanel?] { p?.orderOut(nil) }
         hud = nil
         border = nil
@@ -381,20 +421,33 @@ private final class DisplayLink: NSObject {
 
 /// Small pill with elapsed time, microphone level, stop and discard. Never appears in the recording.
 private final class RecordingHUD: RecordingPanel {
+    enum Status: Equatable { case gettingReady, countdown(Int), recording(String), makingGIF(Double) }
+
     private let label = NSTextField(labelWithString: "")
     private let dot = NSView(frame: NSRect(x: 14, y: 13, width: 10, height: 10))
-    private var stopButton: NSButton!
+    private var primary: NSButton!
+    private var secondary: NSButton!
+    private var draw: NSButton!
+    var isDrawing = false {
+        didSet {
+            draw.layer?.backgroundColor = isDrawing ? NSColor.controlAccentColor.cgColor : nil
+            draw.setAccessibilitySelected(isDrawing)
+        }
+    }
     private let meter = NSView(), meterFill = NSView()
     private let micWarning = NSTextField(labelWithString: "Mic is silent")
     private var lastSound = Date()
-    private let onStop: () -> Void
+    private var status: Status?
+    private let onPrimary: () -> Void
     private let onDiscard: () -> Void
+    private let onDraw: () -> Void
 
-    init(screen: NSScreen, onStop: @escaping () -> Void, onDiscard: @escaping () -> Void) {
-        self.onStop = onStop
+    init(screen: NSScreen, onPrimary: @escaping () -> Void, onDiscard: @escaping () -> Void, onDraw: @escaping () -> Void) {
+        self.onPrimary = onPrimary
         self.onDiscard = onDiscard
-        let size = NSSize(width: 290, height: 36)
-        super.init(frame: NSRect(x: screen.frame.midX - size.width / 2, y: screen.visibleFrame.minY + 16,
+        self.onDraw = onDraw
+        let size = NSSize(width: 320, height: 36)
+        super.init(frame: NSRect(x: screen.visibleFrame.midX - size.width / 2, y: screen.visibleFrame.minY + 16,
                                  width: size.width, height: size.height))
         isMovableByWindowBackground = true
         hasShadow = true
@@ -410,8 +463,7 @@ private final class RecordingHUD: RecordingPanel {
         dot.layer?.cornerRadius = 5
         label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         label.textColor = .white
-        label.frame = NSRect(x: 32, y: 9, width: 122, height: 18)
-        stopButton = button("stop.fill", "Stop and save", #selector(stopTapped), x: 226)
+        label.frame = NSRect(x: 32, y: 9, width: 124, height: 18)
         meter.frame = NSRect(x: 156, y: 15, width: 60, height: 6)
         meterFill.frame = NSRect(x: 0, y: 0, width: 0, height: 6)
         for (v, c) in [(meter, NSColor(white: 1, alpha: 0.2)), (meterFill, .systemGreen)] {
@@ -420,33 +472,66 @@ private final class RecordingHUD: RecordingPanel {
             v.layer?.cornerRadius = 3
         }
         meter.addSubview(meterFill)
-        meter.toolTip = "Microphone level"
         meter.isHidden = true
         micWarning.font = .systemFont(ofSize: 11, weight: .semibold)
         micWarning.textColor = .systemOrange
         micWarning.alignment = .right
-        micWarning.frame = NSRect(x: 136, y: 10, width: 86, height: 16)
+        micWarning.frame = NSRect(x: 146, y: 10, width: 76, height: 16)
         micWarning.toolTip = "The microphone is sending no sound at all. Check that it isn't muted, or stop and choose another."
         micWarning.isHidden = true
-        for v in [dot, label, meter, micWarning, stopButton, button("trash", "Discard", #selector(discardTapped), x: 256)] as [NSView] {
-            back.addSubview(v)
-        }
+        draw = button(#selector(drawTapped), x: 226)
+        draw.wantsLayer = true
+        draw.layer?.cornerRadius = 6
+        primary = button(#selector(primaryTapped), x: 256)
+        secondary = button(#selector(discardTapped), x: 286)
+        for v in [dot, label, meter, micWarning, draw, primary, secondary] as [NSView] { back.addSubview(v) }
     }
 
-    private func button(_ symbol: String, _ tip: String, _ action: Selector, x: CGFloat) -> NSButton {
-        let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip) ?? NSImage(),
-                         target: self, action: action)
+    private func button(_ action: Selector, x: CGFloat) -> NSButton {
+        let b = NSButton(image: NSImage(), target: self, action: action)
         b.isBordered = false
         b.contentTintColor = .white
-        b.toolTip = tip
         b.frame = NSRect(x: x, y: 5, width: 26, height: 26)
         return b
     }
 
-    func show(_ text: String, recording: Bool) {
-        if label.stringValue != text { label.stringValue = text }
-        dot.layer?.backgroundColor = (recording ? NSColor.systemRed : .systemGray).cgColor
-        stopButton.isHidden = !recording
+    private func set(_ b: NSButton, _ symbol: String?, _ tip: String = "") {
+        b.isHidden = symbol == nil
+        guard let symbol else { return }
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        b.toolTip = tip
+    }
+
+    func show(_ new: Status) {
+        guard new != status else { return }
+        status = new
+        var red = false
+        set(draw, nil)
+        switch new {
+        case .gettingReady:
+            label.stringValue = "Getting ready…"
+            set(primary, nil)
+            set(secondary, "xmark", "Cancel")
+        case let .countdown(n):
+            label.stringValue = "Recording in \(n)…"
+            set(primary, "play.fill", "Start now")
+            set(secondary, "xmark", "Cancel")
+        case let .recording(time):
+            label.stringValue = time
+            red = true
+            set(draw, "pencil", "Draw on screen (\(Shortcut.Action.draw.shortcut.description))")
+            set(primary, "stop.fill", "Stop and save")
+            set(secondary, "trash", "Discard")
+        case let .makingGIF(done):
+            label.stringValue = "Making GIF… \(Int(done * 100))%"
+            set(primary, nil)
+            set(secondary, "xmark", "Cancel GIF (the video is already saved)")
+            meter.isHidden = false
+            meter.toolTip = nil
+            meterFill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            meterFill.frame.size.width = CGFloat(done) * meter.bounds.width
+        }
+        dot.layer?.backgroundColor = (red ? NSColor.systemRed : .systemGray).cgColor
     }
 
     /// Even a quiet room isn't exactly zero, so a steady zero means the microphone is off or muted.
@@ -455,10 +540,12 @@ private final class RecordingHUD: RecordingPanel {
         let silent = Date().timeIntervalSince(lastSound) > 1.5
         micWarning.isHidden = !silent
         meter.isHidden = silent
+        meter.toolTip = "Microphone level"
         let db = 20 * log10(max(peak, 0.0001))              // -60...0 dB across the bar
         meterFill.frame.size.width = CGFloat(min(max((db + 60) / 60, 0), 1)) * meter.bounds.width
     }
 
-    @objc private func stopTapped() { onStop() }
+    @objc private func primaryTapped() { onPrimary() }
     @objc private func discardTapped() { onDiscard() }
+    @objc private func drawTapped() { onDraw() }
 }

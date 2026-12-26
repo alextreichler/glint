@@ -304,12 +304,19 @@ final class CameraCompositor {
             return b
         }
         guard let screen = buffer(), let out = buffer() else { return }
-        render(screen: screen, camera: buffer(), rect: CGRect(x: 8, y: 8, width: 32, height: 32), into: out)
+        render(screen: screen, drawing: buffer(), camera: buffer(), rect: CGRect(x: 8, y: 8, width: 32, height: 32), into: out)
     }
 
     /// `rect` is in output pixels, origin bottom-left.
-    func render(screen: CVPixelBuffer, camera: CVPixelBuffer?, rect: CGRect, into output: CVPixelBuffer) {
+    func render(screen: CVPixelBuffer, drawing: CVPixelBuffer?, camera: CVPixelBuffer?, rect: CGRect, into output: CVPixelBuffer) {
         var image = CIImage(cvPixelBuffer: screen)
+        if let drawing {
+            var marks = CIImage(cvPixelBuffer: drawing)
+            if marks.extent != image.extent {
+                marks = marks.transformed(by: CGAffineTransform(scaleX: image.extent.width / marks.extent.width, y: image.extent.height / marks.extent.height))
+            }
+            image = marks.composited(over: image).cropped(to: image.extent)
+        }
         if let camera, rect.width > 0 {
             let cam = CIImage(cvPixelBuffer: camera), k = rect.width / cam.extent.width
             image = cam.transformed(by: CGAffineTransform(translationX: rect.minX, y: rect.minY).scaledBy(x: k, y: k))

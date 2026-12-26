@@ -28,6 +28,8 @@ final class DimView: PassthroughView {
     private let border = CAShapeLayer()
     private let handles = CAShapeLayer()
     private let label = CATextLayer()
+    /// 1 is the usual dimming, 0 none.
+    var strength: CGFloat = 1 { didSet { if strength != oldValue { dim.fillColor = NSColor(white: 0, alpha: 0.45 * strength).cgColor } } }
     private let labelFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
 
     override init(frame: NSRect) {
@@ -122,11 +124,14 @@ struct Handle: Equatable {
     var cursor: NSCursor {
         if dx == 0 { return .resizeUpDown }
         if dy == 0 { return .resizeLeftRight }
+        if #available(macOS 15, *) {
+            return .frameResize(position: dy > 0 ? (dx < 0 ? .topLeft : .topRight) : (dx < 0 ? .bottomLeft : .bottomRight), directions: .all)
+        }
         return .crosshair
     }
 }
 
-final class CaptureView: NSView, NSTextViewDelegate {
+final class CaptureView: NSView, DrawingOwner {
     let image: CGImage
     var onCopy: ((CGImage) -> Void)?
     var onSave: ((CGImage) -> Void)?
@@ -134,7 +139,11 @@ final class CaptureView: NSView, NSTextViewDelegate {
     var onBeginSelection: ((CaptureView) -> Void)?
 
     private(set) var selection: NSRect?
-    private var annotations: [Annotation] = []
+    private var marks = Marks() { didSet { toolbar?.refresh() } }
+    private var annotations: [Annotation] { marks.all }
+    var canUndo: Bool { marks.canUndo }
+    var canRedo: Bool { marks.canRedo }
+    var canClear: Bool { !marks.isEmpty || entry != nil }
     private var current: Annotation?
 
     private(set) var tool: Tool = .none
@@ -155,8 +164,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
     private let dimView: DimView
     private let canvas: CanvasView
     private var toolbar: Toolbar!
-    private var textView: NSTextView?
-    private var textTop: CGFloat = 0
+    private var entry: TextEntry?
 
     /// Pixels per point of the captured image.
     var pixelScale: CGFloat { CGFloat(image.width) / bounds.width }
@@ -174,7 +182,11 @@ final class CaptureView: NSView, NSTextViewDelegate {
         }
         canvas.owner = self
         canvas.wantsLayer = true
-        toolbar = Toolbar(owner: self)
+        toolbar = Toolbar(owner: self, tools: [.arrow, .text, .rect, .pen, .redact], buttons: [
+            ("doc.on.doc", "Copy to clipboard (⌘C / Enter)", { [weak self] in self?.copyResult() }),
+            ("square.and.arrow.down", "Save to \(SaveFolder.screenshots.available.lastPathComponent) (⌘S)", { [weak self] in self?.saveResult() }),
+            ("xmark", "Cancel (Esc)", { [weak self] in self?.cancel() }),
+        ])
         toolbar.isHidden = true
         addSubview(toolbar)
         dimView.update(selection: nil, pixelSize: nil, showHandles: false)
@@ -204,16 +216,44 @@ final class CaptureView: NSView, NSTextViewDelegate {
 
     func setColor(_ c: NSColor) {
         color = c
-        textView?.textColor = c
-        textView?.insertionPointColor = c
+        entry?.setColor(c)
         toolbar.refresh()
     }
 
     func undo() {
         commitText()
-        guard let last = annotations.popLast() else { return }
-        canvas.setNeedsDisplay(last.bounds)
+        if let r = marks.undo() { canvas.setNeedsDisplay(r) }
     }
+
+    func redo() {
+        commitText()
+        if let r = marks.redo() { canvas.setNeedsDisplay(r) }
+    }
+
+    func clear() {
+        commitText()
+        marks.clear()
+        canvas.needsDisplay = true
+    }
+
+    private func add(_ a: Annotation) {
+        marks.add(a)
+        canvas.setNeedsDisplay(a.bounds)
+    }
+
+    /// The screenshot at one pixel per 14-point block, for the redact tool.
+    private lazy var mosaic: CGImage? = {
+        let w = max(1, Int((bounds.width / 14).rounded())), h = max(1, Int((bounds.height / 14).rounded()))
+        // In two steps: scaling straight down samples too few pixels to hide the detail.
+        func shrink(_ i: CGImage, _ w: Int, _ h: Int) -> CGImage? {
+            let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            c?.interpolationQuality = .high
+            c?.draw(i, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return c?.makeImage()
+        }
+        return shrink(image, w * 4, h * 4).flatMap { shrink($0, w, h) }
+    }()
 
     func copyResult() {
         commitText()
@@ -267,7 +307,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
 
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        for a in annotations { a.draw() }
+        for a in annotations { a.draw(shadowScale: scale) }
         NSGraphicsContext.restoreGraphicsState()
         return ctx.makeImage() ?? cropped
     }
@@ -315,7 +355,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
         window?.makeKey()
         let p = convert(event.locationInWindow, from: nil)
 
-        if textView != nil {
+        if entry != nil {
             commitText()
             if tool == .text { return }      // click away just finishes the text
         }
@@ -338,6 +378,9 @@ final class CaptureView: NSView, NSTextViewDelegate {
                     current = Annotation(kind: .arrow(p, p), color: color, width: lineWidth); drag = .drawing
                 case .rect:
                     current = Annotation(kind: .rect(p, p), color: color, width: lineWidth); drag = .drawing
+                case .redact:
+                    guard let mosaic else { return }
+                    current = Annotation(kind: .redact(p, p, mosaic, bounds), color: color, width: lineWidth); drag = .drawing
                 case .pen:
                     current = Annotation(kind: .pen([p]), color: color, width: lineWidth); drag = .drawing
                 }
@@ -387,15 +430,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
         case .drawing:
             guard var c = current else { return }
             let before = c.bounds
-            let shift = event.modifierFlags.contains(.shift)
-            switch c.kind {
-            case let .arrow(a, _): c.kind = .arrow(a, shift ? Self.snap45(from: a, to: p) : p)
-            case let .rect(a, _): c.kind = .rect(a, shift ? Self.square(from: a, to: p) : p)
-            case var .pen(pts):
-                if let last = pts.last, hypot(last.x - p.x, last.y - p.y) < 1 { return }
-                pts.append(p); c.kind = .pen(pts)
-            case .text: break
-            }
+            guard c.extend(to: p, constrained: event.modifierFlags.contains(.shift)) else { return }
             current = c
             canvas.setNeedsDisplay(before.union(c.bounds))
         }
@@ -420,7 +455,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
             layoutToolbar()
         case .drawing:
             if let c = current {
-                if c.isMeaningful { annotations.append(c) }
+                if c.isMeaningful { add(c) }
                 canvas.setNeedsDisplay(c.bounds)
             }
             current = nil
@@ -462,93 +497,22 @@ final class CaptureView: NSView, NSTextViewDelegate {
         toolbar.refresh()
     }
 
-    private static func snap45(from a: NSPoint, to b: NSPoint) -> NSPoint {
-        let dx = b.x - a.x, dy = b.y - a.y
-        let len = hypot(dx, dy)
-        let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
-        return NSPoint(x: a.x + cos(angle) * len, y: a.y + sin(angle) * len)
-    }
-
-    private static func square(from a: NSPoint, to b: NSPoint) -> NSPoint {
-        let s = max(abs(b.x - a.x), abs(b.y - a.y))
-        return NSPoint(x: a.x + (b.x >= a.x ? s : -s), y: a.y + (b.y >= a.y ? s : -s))
-    }
-
     var currentLineWidth: CGFloat { lineWidth }
 
     // MARK: - Text
 
-    private var textFont: NSFont { .systemFont(ofSize: 10 + lineWidth * 3, weight: .semibold) }
-
     private func beginText(at p: NSPoint) {
-        let font = textFont
-        let lineHeight = ceil(font.ascender - font.descender + font.leading)
-        let frame = NSRect(x: p.x, y: p.y - lineHeight / 2, width: 4, height: lineHeight)
-        let tv = NSTextView(frame: frame)
-        tv.font = font
-        tv.textColor = color
-        tv.insertionPointColor = color
-        tv.drawsBackground = false
-        tv.isRichText = false
-        tv.allowsUndo = true
-        tv.isAutomaticQuoteSubstitutionEnabled = false
-        tv.isAutomaticDashSubstitutionEnabled = false
-        tv.isAutomaticSpellingCorrectionEnabled = false
-        tv.isContinuousSpellCheckingEnabled = false
-        tv.textContainerInset = .zero
-        tv.textContainer?.lineFragmentPadding = 0
-        tv.textContainer?.widthTracksTextView = false
-        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
-                                                 height: CGFloat.greatestFiniteMagnitude)
-        tv.isHorizontallyResizable = true
-        tv.isVerticallyResizable = true
-        tv.minSize = frame.size
-        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        tv.typingAttributes = [.font: font, .foregroundColor: color]
-        tv.wantsLayer = true
-        tv.layer?.borderWidth = 1
-        tv.layer?.borderColor = NSColor(white: 1, alpha: 0.6).cgColor
-        tv.delegate = self
-        textTop = frame.maxY
-        textView = tv
-        addSubview(tv, positioned: .below, relativeTo: toolbar)
-        window?.makeFirstResponder(tv)
-    }
-
-    func textDidChange(_ notification: Notification) {
-        guard let tv = textView else { return }
-        tv.sizeToFit()
-        // Grow downward from the click point, like a normal text box.
-        tv.setFrameOrigin(NSPoint(x: tv.frame.minX, y: textTop - tv.frame.height))
-    }
-
-    func textView(_ tv: NSTextView, doCommandBy selector: Selector) -> Bool {
-        if selector == #selector(NSResponder.insertNewline(_:)) {
-            if NSEvent.modifierFlags.contains(.shift) {
-                tv.insertNewlineIgnoringFieldEditor(nil)
-            } else {
-                commitText()
-            }
-            return true
-        }
-        if selector == #selector(NSResponder.cancelOperation(_:)) {
-            commitText()
-            return true
-        }
-        return false
+        entry = TextEntry(at: p, in: self, below: toolbar, color: color, width: lineWidth, outlined: true)
+        entry?.onFinish = { [weak self] in self?.commitText() }
+        toolbar.refresh()
     }
 
     private func commitText() {
-        guard let tv = textView else { return }
-        textView = nil
-        let s = tv.string
-        if !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let font = tv.font {
-            let attr = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: tv.textColor ?? color])
-            let a = Annotation(kind: .text(attr, tv.frame), color: tv.textColor ?? color, width: lineWidth)
-            annotations.append(a)
-            canvas.setNeedsDisplay(a.bounds)
-        }
-        tv.removeFromSuperview()
+        guard let entry else { return }
+        self.entry = nil
+        if let a = entry.annotation { add(a) }
+        entry.remove()
+        toolbar.refresh()
         window?.makeFirstResponder(self)
     }
 
@@ -561,8 +525,10 @@ final class CaptureView: NSView, NSTextViewDelegate {
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "c": copyResult(); return true
         case "s": saveResult(); return true
-        case "z" where textView == nil: undo(); return true
-        case "a" where textView == nil:
+        case "z" where entry == nil:
+            if event.modifierFlags.contains(.shift) { redo() } else { undo() }
+            return true
+        case "a" where entry == nil:
             onBeginSelection?(self)
             selection = bounds
             refreshSelectionChrome()
@@ -577,6 +543,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
         switch Int(event.keyCode) {
         case 53: cancel(); return                         // esc
         case 36, 76: copyResult(); return                 // return / enter
+        case 51, 117: clear(); return                     // delete
         case 123, 124, 125, 126:                          // arrows nudge selection
             nudge(event); return
         default: break
@@ -587,6 +554,7 @@ final class CaptureView: NSView, NSTextViewDelegate {
         case "t": setTool(.text)
         case "r": setTool(.rect)
         case "p": setTool(.pen)
+        case "b": setTool(.redact)
         case "v", "m": if tool != .none { setTool(tool) }
         case let c? where Toolbar.paletteKeys.contains(c):
             if let i = Toolbar.paletteKeys.firstIndex(of: c) { setColor(Toolbar.palette[i]) }

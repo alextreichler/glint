@@ -4,6 +4,8 @@ import Carbon.HIToolbox
 final class HotKey {
     private var ref: EventHotKeyRef?
     private let id: UInt32
+    /// False if macOS refused the combination.
+    private(set) var isRegistered = false
 
     nonisolated(unsafe) private static var handlers: [UInt32: () -> Void] = [:]
     nonisolated(unsafe) private static var installed = false
@@ -13,7 +15,7 @@ final class HotKey {
         HotKey.handlers[id] = handler
         HotKey.installHandler()
         let hotKeyID = EventHotKeyID(signature: OSType(0x474C_4E54) /* 'GLNT' */, id: id)
-        RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hotKeyID, GetApplicationEventTarget(), 0, &ref)
+        isRegistered = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hotKeyID, GetApplicationEventTarget(), 0, &ref) == noErr
     }
 
     deinit {

@@ -72,6 +72,10 @@ enum RecordSettings {
         get { d.bool(forKey: "record.gif") }
         set { d.set(newValue, forKey: "record.gif") }
     }
+    static var countdown: Bool {
+        get { d.object(forKey: "record.countdown") as? Bool ?? true }
+        set { d.set(newValue, forKey: "record.countdown") }
+    }
     static var microphones: [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified).devices
     }
@@ -142,7 +146,10 @@ final class RecordPicker {
         let i = windows.firstIndex { $0.frame.contains(NSEvent.mouseLocation) } ?? 0
         bar = RecordBar(picker: self)
         let f = views[i].bounds
-        bar.setFrameOrigin(NSPoint(x: (f.midX - bar.frame.width / 2).rounded(), y: 110))
+        bar.fit(width: f.width - 24)
+        // Clear of the Dock, wherever it is.
+        let free = NSScreen.screens[i].visibleFrame.offsetBy(dx: -NSScreen.screens[i].frame.minX, dy: -NSScreen.screens[i].frame.minY)
+        bar.setFrameOrigin(NSPoint(x: max(12, min((free.midX - bar.frame.width / 2).rounded(), f.width - bar.frame.width - 12)), y: free.minY + 40))
         views[i].addSubview(bar)
         for w in windows { w.orderFrontRegardless() }
         windows[i].makeKeyAndOrderFront(nil)
@@ -188,6 +195,7 @@ private final class PickerView: NSView {
     private weak var picker: RecordPicker?      // AppKit can deliver tracking events after the picker is gone
     private let dim: DimView
     private var hovered: WindowInfo?
+    private var isPointedAt = false
 
     private enum Drag { case none, creating(NSPoint), moving(NSRect, NSPoint), resizing(Handle, NSRect, NSPoint) }
     private var drag: Drag = .none
@@ -223,8 +231,12 @@ private final class PickerView: NSView {
     func refresh() {
         guard let picker else { return }
         var shown: NSRect?
+        dim.strength = 1
         switch picker.target {
-        case let .screen(s)?: if s == screen { shown = bounds }
+        case let .screen(s)?:
+            if s == screen { shown = bounds }
+            // Half-lit while pointed at: a click will choose it.
+            dim.strength = s != screen && isPointedAt ? 0.4 : 1
         case .area?: shown = area
         case let .window(w)?: shown = local(w.frame).intersection(bounds)
         case nil: if picker.mode == .window, let hovered { shown = local(hovered.frame).intersection(bounds) }
@@ -242,11 +254,13 @@ private final class PickerView: NSView {
         let overBar = hitTest(p).map { $0 !== self } ?? false
         (picker.mode == .area && !overBar ? NSCursor.crosshair : .arrow).set()
         hovered = overBar ? nil : picker.window(at: NSEvent.mouseLocation)
-        if picker.mode == .window { refresh() }
+        isPointedAt = !overBar
+        if picker.mode != .area { refresh() }
     }
 
     override func mouseExited(with event: NSEvent) {
         hovered = nil
+        isPointedAt = false
         refresh()
     }
 
@@ -316,8 +330,9 @@ private final class RecordBar: NSVisualEffectView {
     private let mic = NSPopUpButton()
     private let cam = NSPopUpButton()
     private let look = NSPopUpButton(frame: .zero, pullsDown: true)
-    private let system = NSButton(checkboxWithTitle: "System audio", target: nil, action: nil)
-    private let gif = NSButton(checkboxWithTitle: "Also save GIF", target: nil, action: nil)
+    private let options = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var deviceWidths: [NSLayoutConstraint] = []
+    private let stack = NSStackView()
     private let record = NSButton(title: "Record", target: nil, action: nil)
     private let mics = RecordSettings.microphones
     private let cams = RecordSettings.cameras
@@ -344,30 +359,51 @@ private final class RecordBar: NSVisualEffectView {
         look.toolTip = "Camera shape, border and background"
         CameraStyleMenu.shared.add(to: look.menu!)
         look.isEnabled = cam.indexOfSelectedItem > 0
-        system.state = RecordSettings.systemAudio ? .on : .off
-        gif.state = RecordSettings.gif ? .on : .off
-        gif.toolTip = "Also save a silent GIF of the video. Best for short clips."
+        options.addItem(withTitle: "Options")
+        options.menu?.autoenablesItems = false
+        for (title, tip, isOn, action) in [
+            ("Record System Audio", "Sound from the apps being recorded", RecordSettings.systemAudio, #selector(systemChanged(_:))),
+            ("Also Save GIF", "A silent GIF of the video. Best for short clips.", RecordSettings.gif, #selector(gifChanged(_:))),
+            ("3-Second Countdown", "", RecordSettings.countdown, #selector(countdownChanged(_:))),
+        ] as [(String, String, Bool, Selector)] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = isOn ? .on : .off
+            item.toolTip = tip
+            options.menu?.addItem(item)
+        }
         modes.toolTip = "Area (1), Window (2), Screen (3)"
         record.bezelColor = .systemRed
         record.toolTip = "Start recording (Enter)"
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelTapped))
         for (c, a) in [(modes, #selector(modeChanged)), (mic, #selector(micChanged)), (cam, #selector(camChanged)),
-                       (system, #selector(systemChanged)), (gif, #selector(gifChanged)), (record, #selector(recordTapped))] as [(NSControl, Selector)] {
+                       (record, #selector(recordTapped))] as [(NSControl, Selector)] {
             c.target = self
             c.action = a
         }
 
-        let stack = NSStackView(views: [modes, mic, cam, look, system, gif, cancel, record])
+        stack.setViews([modes, mic, cam, look, options, cancel, record], in: .leading)
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
         for v in stack.views { (v as? NSControl)?.refusesFirstResponder = true }
-        for p in [mic, cam] { p.widthAnchor.constraint(equalToConstant: 170).isActive = true }
+        deviceWidths = [mic, cam].map { $0.widthAnchor.constraint(equalToConstant: 170) }
+        NSLayoutConstraint.activate(deviceWidths)
         setFrameSize(stack.fittingSize)
         stack.frame = bounds
         stack.autoresizingMask = [.width, .height]
         addSubview(stack)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Narrows the device menus, and then the gaps, on small screens.
+    func fit(width: CGFloat) {
+        let extra = stack.fittingSize.width - width
+        if extra > 0 {
+            deviceWidths.forEach { $0.constant = max(90, 170 - extra / 2) }
+            if stack.fittingSize.width > width { stack.spacing = 6 }
+        }
+        setFrameSize(stack.fittingSize)
+    }
 
     private func fill(_ p: NSPopUpButton, _ none: String, _ devices: [AVCaptureDevice], _ selected: AVCaptureDevice?) {
         // Straight into the menu: addItem(withTitle:) on the button drops duplicate names.
@@ -390,8 +426,13 @@ private final class RecordBar: NSVisualEffectView {
         RecordSettings.camera = cam.indexOfSelectedItem > 0 ? cams[cam.indexOfSelectedItem - 1] : nil
         look.isEnabled = cam.indexOfSelectedItem > 0
     }
-    @objc private func systemChanged() { RecordSettings.systemAudio = system.state == .on }
-    @objc private func gifChanged() { RecordSettings.gif = gif.state == .on }
+    private func flip(_ item: NSMenuItem) -> Bool {
+        item.state = item.state == .on ? .off : .on
+        return item.state == .on
+    }
+    @objc private func systemChanged(_ item: NSMenuItem) { RecordSettings.systemAudio = flip(item) }
+    @objc private func gifChanged(_ item: NSMenuItem) { RecordSettings.gif = flip(item) }
+    @objc private func countdownChanged(_ item: NSMenuItem) { RecordSettings.countdown = flip(item) }
     @objc private func recordTapped() { picker?.record() }
     @objc private func cancelTapped() { picker?.cancel() }
 
