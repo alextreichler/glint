@@ -40,3 +40,7 @@ While recording, drag the camera to move it, scroll over it to resize it, or rig
 - Glint keeps asking for permission? Run `tccutil reset ScreenCapture com.alextreichler.glint`, then reopen it and allow access again.
 
 All shortcuts and details are in the [guide](docs/GUIDE.md).
+
+## License
+
+[MIT](LICENSE). Fork it, change it, make it yours.
