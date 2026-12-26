@@ -57,7 +57,7 @@ final class Toolbar: NSVisualEffectView {
         add(button("arrow.uturn.backward", "Undo (⌘Z)", #selector(undoTapped)), width: b)
         gap()
         add(button("doc.on.doc", "Copy to clipboard (⌘C / Enter)", #selector(copyTapped)), width: b)
-        add(button("square.and.arrow.down", "Save to Desktop (⌘S)", #selector(saveTapped)), width: b)
+        add(button("square.and.arrow.down", "Save to \(SaveFolder.screenshots.available.lastPathComponent) (⌘S)", #selector(saveTapped)), width: b)
         add(button("xmark", "Cancel (Esc)", #selector(cancelTapped)), width: b)
 
         setFrameSize(NSSize(width: x + 4, height: h))

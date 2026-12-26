@@ -37,7 +37,7 @@ final class CaptureSession {
             }
             view.onSave = { [weak self] img in
                 self?.end()
-                Exporter.saveToDesktop(img, scale: scale)
+                Exporter.save(img, scale: scale)
             }
             view.onBeginSelection = { [weak self] source in
                 self?.views.forEach { if $0 !== source { $0.clearSelection() } }

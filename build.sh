@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds Glint.app (release, ad-hoc signed). Usage: ./build.sh [--install]
+# Builds Glint.app (release, signed). Usage: ./build.sh [--install]
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -12,7 +12,17 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Glint"
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - --options runtime "$APP" >/dev/null
+
+# Ad-hoc signatures change on every build, which makes macOS forget the screen recording,
+# microphone and camera grants. Use GLINT_SIGN_IDENTITY, else the first valid local
+# code-signing identity (self-signed is fine), else ad-hoc.
+IDENTITY="${GLINT_SIGN_IDENTITY:-}"
+if [[ -z "$IDENTITY" ]]; then
+    IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/[0-9]\)/{print $2; exit}')"
+fi
+IDENTITY="${IDENTITY:--}"
+if [[ "$IDENTITY" == "-" ]]; then echo "Signing ad-hoc: macOS will ask for permissions again after each rebuild"; fi
+codesign --force --sign "$IDENTITY" --options runtime --entitlements Glint.entitlements "$APP" >/dev/null
 echo "Built $APP"
 
 if [[ "${1:-}" == "--install" ]]; then

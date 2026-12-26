@@ -13,6 +13,9 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSScreenCaptureUsageDescription</key><string>Glint needs screen access to take screenshots.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Glint needs screen access to take screenshots and record the screen.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Glint records your microphone in screen recordings when you choose one.</string>
+    <key>NSCameraUsageDescription</key><string>Glint shows your camera in screen recordings when you choose one.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
 </dict>
 </plist>

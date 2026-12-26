@@ -24,12 +24,8 @@ enum Exporter {
         }
     }
 
-    static func saveToDesktop(_ image: CGImage, scale: CGFloat) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        let name = "Screenshot \(formatter.string(from: Date())).png"
-        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
-        let url = uniqueURL(desktop.appendingPathComponent(name))
+    static func save(_ image: CGImage, scale: CGFloat) {
+        let url = newURL("Screenshot", "png", in: .screenshots)
         DispatchQueue.global(qos: .userInitiated).async {
             guard let data = png(image, scale: scale) else { return }
             do {
@@ -43,6 +39,32 @@ enum Exporter {
         }
     }
 
+    /// If the move fails the recording stays where it was, and the error says where.
+    static func saveRecording(_ recording: URL) throws -> URL {
+        let url = newURL("Recording", recording.pathExtension, in: .recordings)
+        do {
+            try FileManager.default.moveItem(at: recording, to: url)
+        } catch {
+            throw NSError(domain: "Glint", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "\(error.localizedDescription)\n\nThe recording is still at \(recording.path)"])
+        }
+        return url
+    }
+
+    /// Gives a GIF the same name as its video.
+    static func saveGIF(_ gif: URL, of video: URL) throws -> URL {
+        let name = video.deletingPathExtension().lastPathComponent + ".gif"
+        let url = uniqueURL(SaveFolder.gifs.available.appendingPathComponent(name))
+        try FileManager.default.moveItem(at: gif, to: url)
+        return url
+    }
+
+    private static func newURL(_ kind: String, _ ext: String, in folder: SaveFolder) -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        return uniqueURL(folder.available.appendingPathComponent("\(kind) \(formatter.string(from: Date())).\(ext)"))
+    }
+
     private static func uniqueURL(_ url: URL) -> URL {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return url }
@@ -50,7 +72,7 @@ enum Exporter {
         let dir = url.deletingLastPathComponent()
         var n = 2
         while true {
-            let candidate = dir.appendingPathComponent("\(base) (\(n)).png")
+            let candidate = dir.appendingPathComponent("\(base) (\(n)).\(url.pathExtension)")
             if !fm.fileExists(atPath: candidate.path) { return candidate }
             n += 1
         }

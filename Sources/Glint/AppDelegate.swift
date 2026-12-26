@@ -10,6 +10,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var session: CaptureSession?
     private var capturing = false
     private var loginItem: NSMenuItem!
+    private let recording = RecordingController()
+    private var recordHotKey: HotKey?
+    private var recordItem: NSMenuItem!
+    private lazy var settings = SettingsWindow()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -19,7 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let capture = NSMenuItem(title: "Capture Area", action: #selector(captureFromMenu), keyEquivalent: "2")
         capture.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(capture)
+        recordItem = NSMenuItem(title: "Record Screen…", action: #selector(recordFromMenu), keyEquivalent: "2")
+        recordItem.keyEquivalentModifierMask = [.command, .shift, .option]
+        menu.addItem(recordItem)
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ","))
         loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
         menu.addItem(loginItem)
         menu.addItem(.separator())
@@ -32,11 +40,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey = HotKey(keyCode: kVK_ANSI_2, modifiers: cmdKey | shiftKey) { [weak self] in
             MainActor.assumeIsolated { self?.startCapture() }
         }
+        recordHotKey = HotKey(keyCode: kVK_ANSI_2, modifiers: cmdKey | shiftKey | optionKey, id: 2) { [weak self] in
+            MainActor.assumeIsolated { self?.toggleRecording() }
+        }
+        recording.onChange = { [weak self] in self?.recordingChanged() }
+        recording.onCaptureError = { [weak self] in self?.showPermissionHelp($0) }
 
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
 
         // Warm the display cache so the first capture is as fast as later ones.
         Task { try? await capturer.refresh() }
+        // The first device lookup takes a noticeable moment; have it done before the recording bar opens.
+        Task.detached(priority: .utility) { _ = (RecordSettings.microphones, RecordSettings.cameras) }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -93,6 +108,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.startCapture() }
     }
 
+    @objc private func showSettings() { settings.show() }
+
+    @objc private func recordFromMenu() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.toggleRecording() }
+    }
+
+    private func toggleRecording() {
+        guard session == nil, !capturing else { return }
+        recording.toggle()
+    }
+
+    private func recordingChanged() {
+        recordItem.title = recording.isIdle ? "Record Screen…" : recording.isRecording ? "Stop Recording"
+            : recording.isMakingGIF ? "Cancel GIF" : "Cancel Recording"
+        statusItem.button?.image = recording.isRecording
+            ? NSImage(systemSymbolName: "record.circle", accessibilityDescription: "Glint, recording")
+            : Self.menuBarIcon()
+        statusItem.button?.contentTintColor = recording.isRecording ? .systemRed : nil
+    }
+
+    /// Quitting mid-recording saves it first.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if recording.isIdle { return .terminateNow }
+        // Deferred: cancelling the picker finishes synchronously, before AppKit is waiting for a reply.
+        recording.finish { DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) } }
+        return .terminateLater
+    }
+
     @objc private func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled {
@@ -106,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startCapture() {
-        guard session == nil, !capturing else { return }
+        guard session == nil, !capturing, !recording.isPicking else { return }
         capturing = true
         Task {
             defer { capturing = false }

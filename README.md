@@ -1,6 +1,6 @@
 # Glint
 
-A tiny, fast Flameshot-style screenshot tool for macOS, in Swift (AppKit + ScreenCaptureKit). Menu-bar only.
+A tiny, fast Flameshot-style screenshot and screen recording tool for macOS, in Swift (AppKit + ScreenCaptureKit). Menu-bar only.
 
 ## Build & install
 
@@ -10,6 +10,12 @@ A tiny, fast Flameshot-style screenshot tool for macOS, in Swift (AppKit + Scree
 ```
 
 The first capture asks for **Screen & System Audio Recording** permission (System Settings → Privacy & Security). Relaunch Glint after granting it.
+
+`build.sh` signs with the first code-signing identity in your keychain (or `GLINT_SIGN_IDENTITY`), so permissions survive rebuilds. Without one it signs ad-hoc, and macOS asks again after every build. If Glint keeps asking although it's switched on in Settings, clear the stale entry and grant it once more:
+
+```sh
+tccutil reset ScreenCapture com.alextreichler.glint
+```
 
 ## Use
 
@@ -25,13 +31,37 @@ Press **⌘⇧2** (or menu bar icon → Capture Area). All displays freeze; drag
 | arrow keys | nudge selection (Shift ×10, Option resizes) |
 | ⌘Z | undo |
 | Enter / ⌘C | copy to clipboard and close |
-| ⌘S | save PNG to Desktop and close |
+| ⌘S | save PNG and close |
 | ⌘A | select whole screen |
 | Esc | cancel |
 
 Text: click to place, type, Enter to finish (Shift+Enter for a new line).
 
 `open -a Glint` while it's running also starts a capture, so you can bind it from Raycast, skhd, etc.
+
+## Record video
+
+Press **⌥⌘⇧2** (or menu bar icon → Record Screen…), pick what to record, then press Enter. After a 3-second countdown, recording starts. Press **⌥⌘⇧2** again to stop. The MP4 (H.264, 60 fps, up to 4K) is saved and shown in Finder.
+
+| Key | Records |
+|---|---|
+| `1` | an area: drag to select, then move or resize it |
+| `2` | a window: click it; it's recorded even when covered or moved |
+| `3` | a whole screen |
+
+- **Microphone**, **camera** and **system audio** are chosen in the bar and remembered. The default microphone is on at first; camera and system audio are off.
+- The camera is a bubble you can drag while recording. Scroll or pinch over it to resize it. Its **shape** (circle, square, pentagon, hexagon), **border** (white, black or double line, brushed steel, wood, neon, wreath, black hole, cardboard box, gilded mirror) and **background** (real, blurred, a colour or your own image) can be set from **Look** in the bar, in Settings, or by right-clicking the bubble, even mid-recording. You're separated from the background on your Mac; nothing is uploaded. In a window recording it stays within the window's frame.
+- If a recorded window is resized (by a tiling window manager, say), it's scaled to fit the original video size, with black around it.
+- A red border marks the recorded area or window. It follows the window and stays visible when another one has focus.
+- The floating control has elapsed time, stop and discard. Neither it nor the border is in the video.
+- **Also save GIF** also makes a silent GIF (15 fps, up to 1200 px). It's best for short clips; the shortcut cancels it while it's being made.
+- The floating control shows the microphone's level, and warns if it's sending no sound. A MacBook's own microphone is off while its lid is closed, so Glint uses another one then.
+- Microphone and system audio are mixed into one track, so both play in browsers and chat apps.
+- macOS asks for microphone and camera access the first time you record with them.
+
+## Where files go
+
+Everything is saved to the Desktop unless you pick other folders in menu bar icon → Settings…. Screenshots, recordings and GIFs each have their own; GIFs go with recordings by default. If a chosen folder isn't available (an unplugged drive, say), the default is used.
 
 ## Why it's fast
 
