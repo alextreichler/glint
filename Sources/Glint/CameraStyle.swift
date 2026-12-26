@@ -46,18 +46,46 @@ struct CameraStyle: Equatable {
     var imagePath: String?
 
     static let sizes: ClosedRange<CGFloat> = 80...400
-    /// Width of the camera itself in points, without its border.
-    static var size: CGFloat {
-        get {
-            let v = UserDefaults.standard.double(forKey: "camera.size")
-            return v > 0 ? min(max(v, sizes.lowerBound), sizes.upperBound) : 180
-        }
+    static let zooms: ClosedRange<CGFloat> = 1...3
+    nonisolated(unsafe) private static var framing: (size: CGFloat, zoom: CGFloat)?
+    nonisolated(unsafe) private static var pendingSave: DispatchWorkItem?
+
+    private static func stored(_ key: String, _ fallback: CGFloat, _ range: ClosedRange<CGFloat>) -> CGFloat {
+        let v = UserDefaults.standard.double(forKey: key)
+        return v > 0 ? min(max(v, range.lowerBound), range.upperBound) : fallback
+    }
+    private static var framingNow: (size: CGFloat, zoom: CGFloat) {
+        get { framing ?? (stored("camera.size", 180, sizes), stored("camera.zoom", 1, zooms)) }
         set {
-            UserDefaults.standard.set(Double(min(max(newValue, sizes.lowerBound), sizes.upperBound)), forKey: "camera.size")
-            NotificationCenter.default.post(name: changed, object: nil)
+            guard framing == nil || newValue != framing! else { return }
+            framing = newValue
+            NotificationCenter.default.post(name: framingChanged, object: nil)
+            // These change with every scroll event; write them once it settles.
+            pendingSave?.cancel()
+            let save = DispatchWorkItem { saveFraming() }
+            pendingSave = save
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: save)
         }
     }
+    static func saveFraming() {
+        guard let f = framing else { return }
+        UserDefaults.standard.set(Double(f.size), forKey: "camera.size")
+        UserDefaults.standard.set(Double(f.zoom), forKey: "camera.zoom")
+    }
 
+    /// Width of the camera itself in points, without its border. Main thread only, like `zoom`.
+    static var size: CGFloat {
+        get { framingNow.size }
+        set { framingNow.size = min(max(newValue, sizes.lowerBound), sizes.upperBound) }
+    }
+    /// How far the camera picture is zoomed in within its shape.
+    static var zoom: CGFloat {
+        get { framingNow.zoom }
+        set { framingNow.zoom = min(max(newValue, zooms.lowerBound), zooms.upperBound) }
+    }
+
+    /// Posted when `size` or `zoom` changes; `changed` is for everything else.
+    static let framingChanged = Notification.Name("GlintCameraFramingChanged")
     static let changed = Notification.Name("GlintCameraStyleChanged")
 
     static var current: CameraStyle {
@@ -90,9 +118,13 @@ final class CameraStyleMenu: NSObject, NSMenuDelegate {
     func add(to menu: NSMenu) {
         menu.autoenablesItems = false
         menu.delegate = self
-        menu.addItem(.sectionHeader(title: "Size (or scroll over the camera)"))
+        menu.addItem(.sectionHeader(title: "Size (scroll over the camera)"))
         for (name, size) in [("Small", 120), ("Medium", 180), ("Large", 280)] as [(String, CGFloat)] {
             add(name, Choice(isOn: { _ in CameraStyle.size == size }, apply: { _ in CameraStyle.size = size }), to: menu)
+        }
+        menu.addItem(.sectionHeader(title: "Zoom (Option-scroll)"))
+        for (name, zoom) in [("1×", 1), ("1.5×", 1.5), ("2×", 2)] as [(String, CGFloat)] {
+            add(name, Choice(isOn: { _ in abs(CameraStyle.zoom - zoom) < 0.01 }, apply: { _ in CameraStyle.zoom = zoom }), to: menu)
         }
         section("Shape", CameraStyle.Shape.allCases, \.shape, in: menu) { $0.rawValue.capitalized }
         section("Border", CameraStyle.Border.allCases, \.border, in: menu) { $0.title }

@@ -106,7 +106,7 @@ final class DimView: PassthroughView {
 final class CanvasView: PassthroughView {
     weak var owner: CaptureView?
     override var isOpaque: Bool { false }
-    override func draw(_ dirtyRect: NSRect) { owner?.drawAnnotations() }
+    override func draw(_ dirtyRect: NSRect) { owner?.drawAnnotations(in: dirtyRect) }
 }
 
 struct Handle: Equatable {
@@ -238,10 +238,10 @@ final class CaptureView: NSView, NSTextViewDelegate {
 
     // MARK: - Rendering
 
-    func drawAnnotations() {
+    func drawAnnotations(in dirty: NSRect) {
         guard let sel = selection, !annotations.isEmpty || current != nil else { return }
         NSBezierPath(rect: sel).addClip()
-        for a in annotations { a.draw() }
+        for a in annotations where a.bounds.intersects(dirty) { a.draw() }
         current?.draw()
     }
 

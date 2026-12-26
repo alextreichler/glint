@@ -29,6 +29,7 @@ final class RecordingController {
     private var gifTask: Task<Void, Error>?
     private var startedAt = Date()
     private var trackedWindow: WindowInfo?
+    private var mapped: (window: NSRect, bubble: NSRect)?
     private var finishWaiters: [() -> Void] = []
 
     /// Hotkey: open the picker, or cancel / stop whatever is under way.
@@ -133,6 +134,7 @@ final class RecordingController {
             bubble = b
             b.container = { [weak self] in self?.trackedWindow?.frame ?? region }
             c.onFrame = { [weak b] picture in MainActor.assumeIsolated { b?.show(picture) } }
+            b.onResize = { [weak c] in c?.fit(pixels: $0) }
             c.start()
             b.orderFrontRegardless()
         }
@@ -245,6 +247,8 @@ final class RecordingController {
     /// Maps the bubble's place over the window to output pixels, kept fully inside the frame.
     private func updateCameraRect() {
         guard let bubble, let recorder, let w = trackedWindow?.frame, w.width > 0 else { return }
+        guard mapped == nil || mapped! != (w, bubble.frame) else { return }
+        mapped = (w, bubble.frame)
         let k = recorder.size.width / recorder.pointWidth
         let side = bubble.frame.width * k
         // Measured from the top-left, where content stays put if the window is resized.
@@ -323,6 +327,7 @@ final class RecordingController {
         if state == .preparing, let recorder { Task { try? await recorder.stop() } }   // releases the microphone
         recorder = nil
         trackedWindow = nil
+        mapped = nil
     }
 
     private func becomeIdle() {
@@ -356,7 +361,7 @@ final class RecordingController {
     }
 }
 
-/// Calls `action` on every display refresh, up to 120 times a second.
+/// Calls `action` on every display refresh, up to 60 times a second: as often as frames are recorded.
 @MainActor
 private final class DisplayLink: NSObject {
     private var link: CADisplayLink?
@@ -366,7 +371,7 @@ private final class DisplayLink: NSObject {
         self.action = action
         super.init()
         let l = screen.displayLink(target: self, selector: #selector(fire))
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         l.add(to: .main, forMode: .common)
         link = l
     }

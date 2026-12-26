@@ -59,10 +59,14 @@ enum Exporter {
         return url
     }
 
+    private static let timestamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        return f
+    }()
+
     private static func newURL(_ kind: String, _ ext: String, in folder: SaveFolder) -> URL {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        return uniqueURL(folder.available.appendingPathComponent("\(kind) \(formatter.string(from: Date())).\(ext)"))
+        return uniqueURL(folder.available.appendingPathComponent("\(kind) \(timestamp.string(from: Date())).\(ext)"))
     }
 
     private static func uniqueURL(_ url: URL) -> URL {

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 
 /// Mixes microphone and system audio into one 48 kHz stereo track as they arrive. Browsers and
@@ -8,7 +9,8 @@ final class AudioMixer {
     static let sampleRate = 48_000
 
     private let start: CMTime
-    private var pending: [Float] = []           // interleaved stereo; pending[0] is frame `base`
+    private var pending: [Float] = []           // interleaved stereo; pending[head] is the start of frame `base`
+    private var head = 0
     private var base = 0
     private var expected: [Source: Int] = [:]   // where each source's next buffer should begin
 
@@ -28,20 +30,32 @@ final class AudioMixer {
 
         let skip = max(0, base - frame)         // before the start, or already written
         guard skip < count else { return }
-        let offset = (frame + skip - base) * 2
+        let offset = head + (frame + skip - base) * 2
         let needed = offset + (count - skip) * 2
         if pending.count < needed { pending.append(contentsOf: repeatElement(0, count: needed - pending.count)) }
-        for i in 0..<(count - skip) * 2 { pending[offset + i] += samples[skip * 2 + i] }
+        pending.withUnsafeMutableBufferPointer { p in
+            samples.withUnsafeBufferPointer { s in
+                let to = p.baseAddress! + offset
+                vDSP_vadd(to, 1, s.baseAddress! + skip * 2, 1, to, 1, vDSP_Length((count - skip) * 2))
+            }
+        }
     }
 
     /// Everything up to `time`, with silence where no source delivered audio.
     func drain(upTo time: CMTime) -> CMSampleBuffer? {
         let count = frameIndex(at: time) - base
         guard count > 0 else { return nil }
-        let have = min(count * 2, pending.count)
-        var out = pending[..<have].map { min(max($0, -1), 1) }
-        out.append(contentsOf: repeatElement(0, count: count * 2 - have))
-        pending.removeFirst(have)
+        let have = min(count * 2, pending.count - head)
+        var out = [Float](repeating: 0, count: count * 2)
+        if have > 0 {
+            var lo: Float = -1, hi: Float = 1
+            pending.withUnsafeBufferPointer { vDSP_vclip($0.baseAddress! + head, 1, &lo, &hi, &out, 1, vDSP_Length(have)) }
+        }
+        head += have
+        if head > Self.sampleRate * 2 {         // now and then, rather than shifting everything each time
+            pending.removeFirst(head)
+            head = 0
+        }
         let pts = CMTimeAdd(start, CMTime(value: CMTimeValue(base), timescale: CMTimeScale(Self.sampleRate)))
         base += count
         return Self.sampleBuffer(out, pts: pts)

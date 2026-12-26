@@ -41,7 +41,10 @@ private final class CameraLookView: NSStackView {
     private let shape = NSPopUpButton(), border = NSPopUpButton(), background = NSPopUpButton()
     private let preview = NSImageView()
     private let renderer = CameraRenderer()
-    private var observer: NSObjectProtocol?
+    private let context = CIContext()
+    private let zoom = NSSlider(value: 1, minValue: Double(CameraStyle.zooms.lowerBound), maxValue: Double(CameraStyle.zooms.upperBound), target: nil, action: nil)
+    private var shownZoom: CGFloat?
+    private var observers: [NSObjectProtocol] = []
 
     init() {
         super.init(frame: .zero)
@@ -55,7 +58,7 @@ private final class CameraLookView: NSStackView {
         }
         func label(_ s: String) -> NSTextField { NSTextField(labelWithString: s) }
         let grid = NSGridView(views: [
-            [label("Shape:"), shape], [label("Border:"), border], [label("Background:"), background],
+            [label("Shape:"), shape], [label("Border:"), border], [label("Background:"), background], [label("Zoom:"), zoom],
             [NSGridCell.emptyContentView, NSButton(title: "Choose Image…", target: self, action: #selector(chooseImage))],
         ])
         grid.rowSpacing = 10
@@ -65,27 +68,43 @@ private final class CameraLookView: NSStackView {
         let choices = NSStackView(views: [grid])
         choices.orientation = .vertical
         alignment = .centerY
+        zoom.target = self
+        zoom.action = #selector(zoomed)
+        zoom.toolTip = "Zoom in on yourself (or Option-scroll over the camera)"
+        zoom.widthAnchor.constraint(equalToConstant: 170).isActive = true
+        renderer.fit(pixels: 480)
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.setAccessibilityLabel("Camera look preview")
         preview.widthAnchor.constraint(equalToConstant: 200).isActive = true
         preview.heightAnchor.constraint(equalToConstant: 200).isActive = true
         spacing = 40
         setViews([choices, preview], in: .leading)
-        observer = NotificationCenter.default.addObserver(forName: CameraStyle.changed, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
+        observers = [
+            NotificationCenter.default.addObserver(forName: CameraStyle.changed, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshIfVisible() }
+            },
+            NotificationCenter.default.addObserver(forName: CameraStyle.framingChanged, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self, self.shownZoom != CameraStyle.zoom { self.refreshIfVisible() }     // size doesn't show here
+                }
+            },
+        ]
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    private func refreshIfVisible() { if window?.isVisible == true { refresh() } }
+
     func refresh() {
         let s = CameraStyle.current
+        shownZoom = CameraStyle.zoom
+        zoom.doubleValue = Double(CameraStyle.zoom)
         shape.selectItem(at: CameraStyle.Shape.allCases.firstIndex(of: s.shape)!)
         border.selectItem(at: CameraStyle.Border.allCases.firstIndex(of: s.border)!)
         background.selectItem(at: CameraStyle.Background.allCases.firstIndex(of: s.background)!)
         let (scene, person) = Self.standIn
-        guard let picture = renderer.render(scene, person: s.background == .real ? nil : person, style: s, time: 0) else { return }
+        guard let picture = renderer.render(scene, person: s.background == .real ? nil : person, style: s, zoom: CameraStyle.zoom, time: 0) else { return }
         let ci = CIImage(cvPixelBuffer: picture)
-        if let cg = CIContext().createCGImage(ci, from: ci.extent) { preview.image = NSImage(cgImage: cg, size: NSSize(width: 200, height: 200)) }
+        if let cg = context.createCGImage(ci, from: ci.extent) { preview.image = NSImage(cgImage: cg, size: NSSize(width: 200, height: 200)) }
     }
 
     @objc private func changed() {
@@ -100,6 +119,8 @@ private final class CameraLookView: NSStackView {
             CameraStyle.current = s
         }
     }
+
+    @objc private func zoomed() { CameraStyle.zoom = CGFloat(zoom.doubleValue) }
 
     @objc private func chooseImage() {
         guard let window else { return }

@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import Accelerate
 import ScreenCaptureKit
 
 enum RecordingError: LocalizedError {
@@ -38,6 +39,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     private var micSession: AVCaptureSession?
     private let levelLock = NSLock()
     private var _micPeak: Float = 0
+    private var _micStarted = false
+    /// Whether the microphone, if there is one, has woken up.
+    var isMicReady: Bool { micSession == nil || levelLock.withLock { _micStarted } }
     /// Loudest microphone sample (0...1) since this was last called; nil without a microphone.
     func takeMicPeak() -> Float? {
         guard micSession != nil else { return nil }
@@ -186,10 +190,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         let end = Self.now
         try? await stream?.stopCapture()      // fails harmlessly if the stream already ended
         if let micSession { DispatchQueue.global().async { micSession.stopRunning() } }
-        let hasContent: Bool = await withCheckedContinuation { done in
-            queue.async { done.resume(returning: self.finishInputs(at: end)) }
-        }
-        guard hasContent else {
+        guard await finishInputs(at: end) else {
             if writer.status == .writing { writer.cancelWriting() }
             try? FileManager.default.removeItem(at: url)
             throw writer.error ?? RecordingError.noFrames
@@ -202,26 +203,46 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
 
     private static var now: CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
 
-    private func finishInputs(at end: CMTime) -> Bool {
-        timer?.cancel()
-        timer = nil
-        stopped = true
-        guard started, writer.status == .writing else { return false }
-        // The screen only sends frames when it changes; repeat the last so a still ending keeps its length.
-        waitUntilReady(video)
-        appendFrame(at: CMTimeSubtract(end, CMTime(value: 1, timescale: CMTimeScale(Self.fps))))
-        if let audio, let rest = mixer?.drain(upTo: end) {
-            waitUntilReady(audio)
-            if audio.isReadyForMoreMediaData { audio.append(rest) }
+    private func finishInputs(at end: CMTime) async -> Bool {
+        let hasContent: Bool = await withCheckedContinuation { done in
+            queue.async { [self] in
+                timer?.cancel()
+                timer = nil
+                stopped = true
+                done.resume(returning: started && writer.status == .writing)
+            }
         }
-        writer.endSession(atSourceTime: CMTimeMaximum(end, lastPTS))
-        video.markAsFinished()
-        audio?.markAsFinished()
+        guard hasContent else { return false }
+        // The screen only sends frames when it changes; repeat the last so a still ending keeps its length.
+        async let v: Void = finish(video) { self.appendFrame(at: CMTimeSubtract(end, CMTime(value: 1, timescale: CMTimeScale(Self.fps)))) }
+        async let a: Void = finish(audio) {
+            if let audio = self.audio, audio.isReadyForMoreMediaData, let rest = self.mixer?.drain(upTo: end) { audio.append(rest) }
+        }
+        _ = await (v, a)
+        await withCheckedContinuation { done in
+            queue.async { [self] in
+                if writer.status == .writing { writer.endSession(atSourceTime: CMTimeMaximum(end, lastPTS)) }
+                done.resume()
+            }
+        }
         return true
     }
 
-    private func waitUntilReady(_ input: AVAssetWriterInput) {
-        for _ in 0..<200 where !input.isReadyForMoreMediaData { usleep(5000) }
+    /// Runs `last` on `queue` once `input` can take more, or after a second if it never can, then closes the input.
+    private func finish(_ input: AVAssetWriterInput?, last: @escaping () -> Void) async {
+        guard let input else { return }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var finished = false                // only touched on `queue`
+            let finish = {
+                guard !finished else { return }
+                finished = true
+                last()
+                input.markAsFinished()
+                done.resume()
+            }
+            input.requestMediaDataWhenReady(on: queue) { if input.isReadyForMoreMediaData { finish() } }
+            queue.asyncAfter(deadline: .now() + 1) { finish() }
+        }
     }
 
     private func tick() {
@@ -282,8 +303,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard !stopped, let samples = AudioMixer.stereoSamples(buffer) else { return }
         var peak: Float = 0
-        for s in samples { peak = max(peak, abs(s)) }
-        levelLock.withLock { _micPeak = max(_micPeak, peak) }
+        vDSP_maxmgv(samples, 1, &peak, vDSP_Length(samples.count))
+        levelLock.withLock { _micPeak = max(_micPeak, peak); _micStarted = true }
         guard let mixer else { return }
         var pts = buffer.presentationTimeStamp
         if let clock = micSession?.synchronizationClock {

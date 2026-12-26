@@ -15,7 +15,8 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unc
     private let lock = NSLock()
     private var latest: CVPixelBuffer?
     private var style = CameraStyle.current
-    private var observer: NSObjectProtocol?
+    private var zoom = CameraStyle.zoom
+    private var observers: [NSObjectProtocol] = []
 
     /// The newest styled picture: square, with a transparent surround.
     var latestFrame: CVPixelBuffer? { lock.withLock { latest } }
@@ -29,19 +30,28 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unc
         session.addInput(input)
         output.setSampleBufferDelegate(self, queue: queue)
         session.addOutput(output)
-        observer = NotificationCenter.default.addObserver(forName: CameraStyle.changed, object: nil, queue: nil) { [weak self] _ in
-            let style = CameraStyle.current
-            self?.queue.async { self?.style = style }
-        }
+        observers = [
+            NotificationCenter.default.addObserver(forName: CameraStyle.changed, object: nil, queue: nil) { [weak self] _ in
+                let style = CameraStyle.current
+                self?.queue.async { self?.style = style }
+            },
+            NotificationCenter.default.addObserver(forName: CameraStyle.framingChanged, object: nil, queue: nil) { [weak self] _ in
+                let zoom = CameraStyle.zoom
+                self?.queue.async { self?.zoom = zoom }
+            },
+        ]
     }
 
-    deinit { observer.map(NotificationCenter.default.removeObserver) }
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
+    /// Draw no larger than needed for a picture shown `pixels` wide.
+    func fit(pixels: CGFloat) { queue.async { self.renderer.fit(pixels: pixels) } }
 
     func start() { queue.async { self.session.startRunning() } }
     func stop() { queue.async { self.session.stopRunning() } }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let frame = buffer.imageBuffer, let picture = renderer.render(frame, style: style) else { return }
+        guard let frame = buffer.imageBuffer, let picture = renderer.render(frame, style: style, zoom: zoom) else { return }
         lock.withLock { latest = picture }
         DispatchQueue.main.async { self.onFrame?(picture) }
     }
@@ -49,15 +59,18 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unc
 
 /// Turns camera frames into styled pictures. Use from one thread at a time.
 final class CameraRenderer {
-    static let side = 960       // sharp on Retina displays up to the largest size
+    private static let sides = [480, 720, 960]
+    private(set) var side = 960
 
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
     private var pool: CVPixelBufferPool?
-    private var style: CameraStyle?
+    private var art: (style: CameraStyle, side: Int)?
     private var mask = CIImage.empty()
     private var back: CIImage?, front: CIImage?, glow: CIImage?, swirl: CIImage?
     private var backdrop: CIImage?
+    private var person: CIImage?
+    private var personIsFresh = false
     private let people = VNSequenceRequestHandler()
     private let findPerson: VNGeneratePersonSegmentationRequest = {
         let r = VNGeneratePersonSegmentationRequest()
@@ -66,44 +79,63 @@ final class CameraRenderer {
         return r
     }()
 
-    init() {
+    init() { makePool() }
+
+    private func makePool() {
+        pool = nil
         CVPixelBufferPoolCreate(nil, nil, [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey: Self.side, kCVPixelBufferHeightKey: Self.side,
+            kCVPixelBufferWidthKey: side, kCVPixelBufferHeightKey: side,
             kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true,
         ] as CFDictionary, &pool)
     }
 
-    func render(_ frame: CVPixelBuffer, style: CameraStyle) -> CVPixelBuffer? {
-        var person: CIImage?
-        if style.background != .real {
+    /// Picks the smallest size that's still sharp when shown `pixels` wide.
+    func fit(pixels: CGFloat) {
+        let new = Self.sides.first { CGFloat($0) >= pixels } ?? Self.sides.last!
+        guard new != side else { return }
+        side = new
+        makePool()
+    }
+
+    func render(_ frame: CVPixelBuffer, style: CameraStyle, zoom: CGFloat = 1) -> CVPixelBuffer? {
+        if style.background == .real {
+            person = nil
+        } else if person == nil || !personIsFresh {
+            // By far the slowest step, so each outline is used for two frames.
             try? people.perform([findPerson], on: frame)
             person = findPerson.results?.first.map { CIImage(cvPixelBuffer: $0.pixelBuffer) }
+            personIsFresh = true
+        } else {
+            personIsFresh = false
         }
-        return render(CIImage(cvPixelBuffer: frame), person: person, style: style)
+        return render(CIImage(cvPixelBuffer: frame), person: person, style: style, zoom: zoom)
     }
 
     /// `person` is white where the person is, at any resolution; nil keeps the real background.
-    func render(_ frame: CIImage, person: CIImage?, style: CameraStyle, time: Double = CACurrentMediaTime()) -> CVPixelBuffer? {
+    func render(_ frame: CIImage, person: CIImage?, style: CameraStyle, zoom: CGFloat = 1, time: Double = CACurrentMediaTime()) -> CVPixelBuffer? {
         prepare(style)
         guard let pool else { return nil }
-        let s = CGFloat(Self.side), all = CGRect(x: 0, y: 0, width: s, height: s)
+        let s = CGFloat(side), all = CGRect(x: 0, y: 0, width: s, height: s)
         let hole = all.insetBy(dx: s * style.border.inset, dy: s * style.border.inset)
 
         // Fill the opening with the middle of the frame.
-        func fit(_ i: CIImage, _ source: CGSize) -> CIImage {
-            let k = hole.width / min(source.width, source.height)
-            return i.transformed(by: CGAffineTransform(translationX: hole.midX - source.width * k / 2, y: hole.midY - source.height * k / 2).scaledBy(x: k, y: k))
+        func fit(_ i: CIImage, _ source: CGSize, zoom: CGFloat = 1) -> CIImage {
+            let k = hole.width / min(source.width, source.height) * zoom
+            // Zoom towards a little above the middle, where faces are.
+            let up: CGFloat = zoom > 1 ? 0.6 : 0.5
+            return i.transformed(by: CGAffineTransform(translationX: hole.midX - source.width * k / 2,
+                                                       y: hole.minY + (hole.height - source.height * k) * up).scaledBy(x: k, y: k))
         }
         let size = frame.extent.size
-        var picture = fit(frame, size)
+        var picture = fit(frame, size, zoom: zoom)
         if let person, let behind = style.background == .blur
             ? picture.clampedToExtent().applyingGaussianBlur(sigma: s * 0.025).cropped(to: all) : backdrop.map({ fit($0, $0.extent.size) }) {
             let m = person.transformed(by: CGAffineTransform(scaleX: size.width / person.extent.width, y: size.height / person.extent.height))
             let blend = CIFilter.blendWithRedMask()
             blend.inputImage = picture
             blend.backgroundImage = behind
-            blend.maskImage = fit(m, size)
+            blend.maskImage = fit(m, size, zoom: zoom)
             picture = blend.outputImage ?? picture
         }
         let cut = CIFilter.blendWithAlphaMask()
@@ -131,18 +163,18 @@ final class CameraRenderer {
     }
 
     private func prepare(_ new: CameraStyle) {
-        guard new != style else { return }
-        let old = style
-        style = new
-        if old?.shape != new.shape || old?.border != new.border {
-            let art = BorderArt(style: new, side: Self.side)
+        let old = art
+        guard old == nil || old!.style != new || old!.side != side else { return }
+        art = (new, side)
+        if old?.style.shape != new.shape || old?.style.border != new.border || old?.side != side {
+            let art = BorderArt(style: new, side: side)
             mask = CIImage(cgImage: art.mask)
             back = art.back.map { CIImage(cgImage: $0) }
             front = art.front.map { CIImage(cgImage: $0) }
             glow = art.glow.map { CIImage(cgImage: $0) }
             swirl = art.swirl.map { CIImage(cgImage: $0) }
         }
-        backdrop = Self.backdrop(new)
+        if old?.style.background != new.background || old?.style.imagePath != new.imagePath { backdrop = Self.backdrop(new) }
     }
 
     private static func backdrop(_ style: CameraStyle) -> CIImage? {
@@ -185,14 +217,17 @@ class RecordingPanel: NSPanel {
     }
 }
 
-/// Draggable camera picture; scroll or pinch to resize it, right-click to change its look. Not mirrored: this is what viewers see.
+/// Draggable camera picture; scroll or pinch to resize it, Option-scroll to zoom, right-click to change its look. Not mirrored: this is what viewers see.
 final class CameraBubble: RecordingPanel {
     private var cameraSide: CGFloat
     private var chosenSize = CameraStyle.size
     /// What's being recorded. Resizing keeps the bubble inside it, unless it was dragged out.
     var container: () -> NSRect? = { nil }
     private var shown: CVPixelBuffer?       // keeps the picture out of the pool while it's on screen
-    private var observer: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
+    /// Told the bubble's width in pixels when it changes.
+    var onResize: ((CGFloat) -> Void)? { didSet { onResize?(pixels) } }
+    private var pixels: CGFloat { frame.width * (NSScreen.screens.map(\.backingScaleFactor).max() ?? 2) }
 
     /// `cameraFrame` is where the camera itself goes; the border extends beyond it.
     init(cameraFrame: NSRect) {
@@ -208,14 +243,14 @@ final class CameraBubble: RecordingPanel {
         CameraStyleMenu.shared.add(to: menu)
         view.menu = menu
         contentView = view
-        observer = NotificationCenter.default.addObserver(forName: CameraStyle.changed, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.restyle()
+        observers = [CameraStyle.changed, CameraStyle.framingChanged].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.restyle() }
             }
         }
     }
 
-    deinit { observer.map(NotificationCenter.default.removeObserver) }
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
     private func restyle() {
         if CameraStyle.size != chosenSize {
@@ -227,12 +262,16 @@ final class CameraBubble: RecordingPanel {
             f.origin.x = min(max(f.minX, c.minX), c.maxX - f.width)
             f.origin.y = min(max(f.minY, c.minY), c.maxY - f.height)
         }
+        guard f != frame else { return }
         setFrame(f, display: true)
+        onResize?(pixels)
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard event.momentumPhase == [] else { return }     // stop when the fingers do
-        CameraStyle.size = cameraSide + event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 8)
+        // macOS turns Shift-scroll sideways, but not Option-scroll.
+        let d = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 8)
+        if event.modifierFlags.contains(.option) { CameraStyle.zoom *= 1 + d * 0.005 } else { CameraStyle.size = cameraSide + d }
     }
 
     override func magnify(with event: NSEvent) { CameraStyle.size = cameraSide * (1 + event.magnification) }
